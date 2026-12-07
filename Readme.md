@@ -30,6 +30,8 @@ mcp_server/
     ├── config/
     │   └── config.json
     ├── services/
+    │   ├── operationRegistry.js
+    │   ├── operationSearch.js
     │   └── swaggerExecutor.js
     ├── swagger/
     │   └── MESSwaggerV3-3.json
@@ -52,14 +54,33 @@ Update the `config/config.json` file with your credentials and server details.
 
 Do not modify any other files.
 
-### Optional performance settings
+### Tools
+
+By default the server exposes 4 tools. Claude searches for the MES operation it needs, reads its parameters, then runs it with the tool that matches what the operation does:
+
+| Tool | What it does | Calls the MES |
+| --- | --- | --- |
+| `mes_search_operations` | Searches the MES operations by keyword, in English or Portuguese ("work order", "downtime", "lote", "parada da máquina"). Each result says which tool runs it. | No |
+| `mes_describe_operation` | Gives the parameters of one operation. | No |
+| `mes_read` | Runs an operation that only reads data (GET). | Yes, read only |
+| `mes_write` | Runs an operation that changes data (POST, PUT, DELETE). | Yes |
+
+Because reading and writing are separate tools, Claude Desktop can be set to always allow `mes_read` and still ask before every `mes_write`. The tools also carry MCP annotations (`readOnlyHint`, `destructiveHint`) that tell the client which ones change data.
+
+Hidden by default:
+
+* `V3_DirectAccess_Get`, `V3_DirectAccess_Post`, `V3_MiddlewareAccess_Get` and `V3_MiddlewareAccess_Post` run any stored procedure named in the request, so they can change any data, even the GET ones. Set `allowStoredProcedures` to `true` to expose them; they then run through `mes_write` only.
+* `V3_ItemInventory_Scrap`: the MES documentation says not to use it. Use `V3_ItemInventory_ScrapWithStorageExec`, or add it to `includeTools` to expose it.
+
+### Optional settings
 
 These keys can be added to `config/config.json`. All are optional.
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `toolMode` | `"dynamic"` | `"dynamic"` exposes 3 small tools (`mes_search_operations`, `mes_describe_operation`, `mes_call_operation`) and Claude looks up the operation it needs. `"full"` exposes one tool per MES operation (252 tools, about 490 KB loaded into every conversation). |
-| `readOnly` | `false` | `true` keeps only GET operations. |
+| `toolMode` | `"dynamic"` | `"dynamic"` exposes the 4 tools above. `"full"` exposes one tool per MES operation instead (247 tools, about 530 KB loaded into every conversation), each marked as reading or changing data. |
+| `readOnly` | `false` | `true` keeps only the operations that read data, and `mes_write` is not offered. |
+| `allowStoredProcedures` | `false` | `true` exposes the 4 stored procedure operations, through `mes_write`. |
 | `includeTags` | all | List of Swagger tags to keep, e.g. `["V3_WO", "V3_JobExec"]`. |
 | `includeTools` | all | List of operation names to keep, e.g. `["V3_WO_Get"]`. |
 | `excludeTools` | none | List of operation names to hide. |

@@ -3,325 +3,238 @@
 // =========================================
 
 import readline from "readline";
-import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
 
 import { executeSwaggerTool, config } from "./services/swaggerExecutor.js";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Load Swagger JSON
-
-const swaggerPath = path.join(__dirname, "swagger", "MESSwaggerV3-3.json");
-
-const swagger = JSON.parse(fs.readFileSync(swaggerPath, "utf-8"));
+import { loadOperations } from "./services/operationRegistry.js";
+import { createOperationSearch } from "./services/operationSearch.js";
 
 // -----------------------------------------
 // Options (all optional, set in config/config.json)
 // -----------------------------------------
-// "dynamic": 3 small tools to search, describe and call operations (default)
+// "dynamic": search and describe tools, plus one tool to read and one to write (default)
 // "full":    one tool per Swagger operation
 const TOOL_MODE = config.toolMode === "full" ? "full" : "dynamic";
-const READ_ONLY = config.readOnly === true;
-const INCLUDE_TAGS = toSet(config.includeTags);
-const INCLUDE_TOOLS = toSet(config.includeTools);
-const EXCLUDE_TOOLS = toSet(config.excludeTools);
 // Longest tool response sent back to the model, in characters
 const MAX_RESPONSE_CHARS = config.maxResponseChars || 200000;
 
-function toSet(list) {
-  return Array.isArray(list) && list.length ? new Set(list) : null;
-}
+const { operations, hidden } = loadOperations(config);
+const searchOperations = createOperationSearch(operations);
+
+const operationList = Object.values(operations);
+const readCount = operationList.filter((op) => op.access === "read").length;
+const writeCount = operationList.length - readCount;
 
 // -----------------------------------------
-// Swagger → MCP Schema Converter
+// Tool annotations
+// They tell the client which tools only read, so it can ask
+// for confirmation before a tool that changes MES data.
 // -----------------------------------------
-function swaggerTypeToJsonSchema(type) {
-  switch (type) {
-    case "integer":
-    case "number":
-      return "number";
-    case "boolean":
-      return "boolean";
-    default:
-      return "string";
-  }
-}
-
-// Swagger summaries come with XML-doc tags like <para>
-function cleanText(text) {
-  return text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-}
-
-// -----------------------------------------------
-// Resolve Swagger $ref → actual definition object
-//  ----------------------------------------------
-function resolveSwaggerRef(ref) {
-  if (!ref) return null;
-  const refPath = ref.replace("#/definitions/", "");
-  return swagger.definitions?.[refPath] || null;
-}
+const LOCAL_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false
+};
+const READ_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: true
+};
+const WRITE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: true
+};
 
 // -----------------------------------------
-// Convert Swagger definition → JSON Schema
-// Each definition is converted once and reused.
-// -----------------------------------------
-const definitionSchemaCache = new Map();
-
-function convertDefinitionToSchema(definition) {
-  // Fallback if definition missing
-  if (!definition || !definition.properties) {
-    return {
-      type: "object",
-      properties: {}
-    };
-  }
-
-  const cached = definitionSchemaCache.get(definition);
-  if (cached) return cached;
-
-  const properties = {};
-  const schema = { type: "object", properties };
-  // Stored before the loop so a self-referencing definition cannot recurse forever
-  definitionSchemaCache.set(definition, schema);
-
-  // Loop all definition properties
-  for (const [key, value] of Object.entries(definition.properties)) {
-    // Nested $ref (child object)
-    if (value.$ref) {
-      const nestedDef = resolveSwaggerRef(value.$ref);
-      properties[key] = convertDefinitionToSchema(nestedDef);
-    }
-    // Normal field
-    else {
-      properties[key] = {
-        type: swaggerTypeToJsonSchema(value.type)
-      };
-
-      if (value.description) {
-        properties[key].description = cleanText(value.description);
-      }
-    }
-  }
-
-  return schema;
-}
-
-// -----------------------------------------
-// Build Input Schema
-// -----------------------------------------
-function buildInputSchema(parameters = []) {
-  const properties = {};
-  const required = [];
-
-  for (const param of parameters) {
-    // Normalize Swagger body param names like "model" → "body"
-    const schemaKey = param.in === "body" ? "body" : param.name;
-
-    // BODY PARAM ($ref from Swagger definitions)
-    if (param.in === "body" && param.schema?.["$ref"]) {
-      const definition = resolveSwaggerRef(param.schema["$ref"]);
-
-      // Copied so the description below does not leak into the cached schema
-      properties[schemaKey] = definition
-        ? { ...convertDefinitionToSchema(definition) }
-        : {
-            type: "object"
-          };
-    }
-
-    // NORMAL PARAM (query/header/path)
-    else {
-      properties[schemaKey] = {
-        type: swaggerTypeToJsonSchema(param.type)
-      };
-    }
-    // DESCRIPTION
-    if (param.description) {
-      properties[schemaKey].description = cleanText(param.description);
-    }
-    // REQUIRED
-    if (param.required) {
-      required.push(schemaKey);
-    }
-  }
-
-  const schema = { type: "object", properties };
-  if (required.length) schema.required = required;
-  return schema;
-}
-
-// -----------------------------------------
-// Build Dynamic Tools Registry
-// Skip MiddlewareAccess APIs
-// Input schemas are built on first use, not at startup.
-// -----------------------------------------
-const tools = {};
-
-for (const [apiPath, methods] of Object.entries(swagger.paths)) {
-  // OMIT any path containing /MiddlewareAccess/
-  if (apiPath.includes("/MiddlewareAccess/")) {
-    continue;
-  }
-
-  for (const [httpMethod, operation] of Object.entries(methods)) {
-    // Friendly business name
-    const toolName = operation.operationId || `${httpMethod}_${apiPath}`;
-    const tags = operation.tags || [];
-
-    if (READ_ONLY && httpMethod !== "get") continue;
-    if (INCLUDE_TAGS && !tags.some((tag) => INCLUDE_TAGS.has(tag))) continue;
-    if (INCLUDE_TOOLS && !INCLUDE_TOOLS.has(toolName)) continue;
-    if (EXCLUDE_TOOLS && EXCLUDE_TOOLS.has(toolName)) continue;
-
-    const parameters = operation.parameters || [];
-    const description = cleanText(operation.summary || toolName);
-    let inputSchema = null;
-
-    tools[toolName] = {
-      name: toolName,
-      method: httpMethod.toUpperCase(),
-      path: apiPath,
-      description,
-      tags,
-      parameters,
-      // Lower-case text used by the search tool
-      searchText: `${toolName} ${description} ${tags.join(" ")}`.toLowerCase(),
-      get inputSchema() {
-        return (inputSchema ??= buildInputSchema(parameters));
-      }
-    };
-  }
-}
-
-// The Swagger document is only needed for $ref lookups from here on
-swagger.paths = null;
-
-// -----------------------------------------
-// Dynamic mode: 3 tools instead of one per operation
+// Dynamic mode: 4 tools instead of one per operation
 // -----------------------------------------
 const SEARCH_TOOL = "mes_search_operations";
 const DESCRIBE_TOOL = "mes_describe_operation";
-const CALL_TOOL = "mes_call_operation";
+const READ_TOOL = "mes_read";
+const WRITE_TOOL = "mes_write";
+
+const TOOL_FOR_ACCESS = { read: READ_TOOL, write: WRITE_TOOL };
+
+function withTitle(tool, title, annotations) {
+  return { ...tool, title, annotations: { title, ...annotations } };
+}
+
+const operationArgsSchema = (example) => ({
+  type: "object",
+  properties: {
+    name: { type: "string", description: `Operation name, e.g. ${example}.` },
+    arguments: {
+      type: "object",
+      description:
+        `Arguments for the operation, as ${DESCRIBE_TOOL} gives them. ` +
+        "Query and header parameters go at the top level, the request body under \"body\"."
+    }
+  },
+  required: ["name"]
+});
 
 const dynamicTools = [
-  {
-    name: SEARCH_TOOL,
-    description:
-      `Search the ${Object.keys(tools).length} AVEVA MES API operations by keyword. ` +
-      "Returns operation names with method and summary. " +
-      `Use ${DESCRIBE_TOOL} to see the parameters and ${CALL_TOOL} to run one.`,
-    inputSchema: {
-      type: "object",
-      properties: {
-        query: {
-          type: "string",
-          description:
-            "Keywords, e.g. 'work order', 'job start', 'lot attr'. Empty lists everything."
-        },
-        method: {
-          type: "string",
-          description: "Optional HTTP method filter: GET, POST, PUT or DELETE."
-        },
-        limit: {
-          type: "number",
-          description: "Maximum results. Default 25."
+  withTitle(
+    {
+      name: SEARCH_TOOL,
+      description:
+        `Search the ${operationList.length} AVEVA MES API operations by keyword, in English or Portuguese. ` +
+        "Returns each operation's name, method, path, summary and the tool that runs it: " +
+        `${READ_TOOL} for the ${readCount} that only read, ${WRITE_TOOL} for the ${writeCount} that change data. ` +
+        `Use ${DESCRIBE_TOOL} to see an operation's parameters.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description:
+              "Keywords, e.g. 'work order', 'start job', 'downtime', 'lote'. Empty lists everything."
+          },
+          method: {
+            type: "string",
+            description: "Optional HTTP method filter: GET, POST, PUT or DELETE."
+          },
+          access: {
+            type: "string",
+            enum: ["read", "write"],
+            description: "Optional: only operations that read, or only those that change data."
+          },
+          limit: {
+            type: "integer",
+            description: "Maximum results. Default 25."
+          }
         }
       }
-    }
-  },
-  {
-    name: DESCRIBE_TOOL,
-    description:
-      "Get the full input schema (query, header and body parameters) of one MES operation.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        name: { type: "string", description: "Operation name, e.g. V3_WO_Get." }
-      },
-      required: ["name"]
-    }
-  },
-  {
-    name: CALL_TOOL,
-    description:
-      `Run one MES operation. Check its parameters with ${DESCRIBE_TOOL} first.`,
-    inputSchema: {
-      type: "object",
-      properties: {
-        name: { type: "string", description: "Operation name, e.g. V3_WO_Get." },
-        arguments: {
-          type: "object",
-          description: "Arguments for the operation, as given by its input schema."
-        }
-      },
-      required: ["name"]
-    }
-  }
+    },
+    "Search MES operations",
+    LOCAL_ANNOTATIONS
+  ),
+  withTitle(
+    {
+      name: DESCRIBE_TOOL,
+      description:
+        "Get the full input schema (query, header and body parameters) of one MES operation, " +
+        "and the tool that runs it.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Operation name, e.g. V3_WO_Get." }
+        },
+        required: ["name"]
+      }
+    },
+    "Describe MES operation",
+    LOCAL_ANNOTATIONS
+  )
 ];
 
-function getTool(name) {
-  // hasOwn: names like "constructor" must not resolve to Object.prototype
-  if (typeof name !== "string" || !Object.hasOwn(tools, name)) {
-    throw new Error(`Tool not found: ${name}`);
-  }
-  return tools[name];
+if (readCount) {
+  dynamicTools.push(
+    withTitle(
+      {
+        name: READ_TOOL,
+        description:
+          "Run one MES operation that only reads data (a GET). " +
+          `Changes nothing in the MES. Check its parameters with ${DESCRIBE_TOOL} first.`,
+        inputSchema: operationArgsSchema("V3_WO_Get")
+      },
+      "Read from MES",
+      READ_ANNOTATIONS
+    )
+  );
 }
 
-function searchOperations({ query = "", method, limit = 25 } = {}) {
-  const words = String(query).toLowerCase().split(/[\s_]+/).filter(Boolean);
-  const wantedMethod = method ? String(method).toUpperCase() : null;
-  const matches = [];
+if (writeCount) {
+  dynamicTools.push(
+    withTitle(
+      {
+        name: WRITE_TOOL,
+        description:
+          "Run one MES operation that changes data: add, update, delete, start or end jobs, " +
+          `release work orders, move inventory and so on (POST, PUT or DELETE). ` +
+          `Check its parameters with ${DESCRIBE_TOOL} first.`,
+        inputSchema: operationArgsSchema("V3_Jobs_Start")
+      },
+      "Write to MES",
+      WRITE_ANNOTATIONS
+    )
+  );
+}
 
-  for (const tool of Object.values(tools)) {
-    if (wantedMethod && tool.method !== wantedMethod) continue;
-
-    let score = 0;
-    for (const word of words) {
-      if (tool.searchText.includes(word)) score++;
-    }
-    if (words.length && score === 0) continue;
-
-    matches.push({ tool, score });
+function getOperation(name) {
+  if (typeof name !== "string" || !name) {
+    throw new Error("Give the operation name.");
   }
+  if (name in operations) return operations[name];
+  if (name in hidden) {
+    throw new Error(`Operation ${name} is disabled: ${hidden[name]}.`);
+  }
+  throw new Error(`Operation not found: ${name}. Use ${SEARCH_TOOL} to find it.`);
+}
 
-  matches.sort((a, b) => b.score - a.score);
-
+function summarize(operation) {
   return {
-    total: matches.length,
-    operations: matches.slice(0, Math.max(1, limit)).map(({ tool }) => ({
-      name: tool.name,
-      method: tool.method,
-      summary: tool.description
-    }))
+    name: operation.name,
+    method: operation.method,
+    path: operation.path,
+    summary: operation.description,
+    tool: TOOL_FOR_ACCESS[operation.access]
   };
 }
 
-function describeOperation({ name } = {}) {
-  const tool = getTool(name);
+function search(args) {
+  const { total, matches } = searchOperations(args);
+  return { total, operations: matches.map(summarize) };
+}
 
-  return {
-    name: tool.name,
-    method: tool.method,
-    path: tool.path,
-    description: tool.description,
-    inputSchema: tool.inputSchema
-  };
+function describe({ name } = {}) {
+  const operation = getOperation(name);
+  return { ...summarize(operation), inputSchema: operation.inputSchema };
+}
+
+// Some clients send nested arguments as a JSON string
+function parseArguments(value) {
+  if (typeof value !== "string") return value || {};
+  try {
+    return JSON.parse(value);
+  } catch {
+    throw new Error("arguments must be an object.");
+  }
+}
+
+function run(access, args = {}) {
+  const operation = getOperation(args.name);
+
+  if (operation.access !== access) {
+    let verb = "changes data";
+    if (operation.access === "read") verb = "only reads data";
+    else if (operation.method === "GET") verb = "runs a stored procedure, which can change data";
+
+    throw new Error(
+      `${operation.name} ${verb} (${operation.method}): run it with ${TOOL_FOR_ACCESS[operation.access]}.`
+    );
+  }
+
+  return executeSwaggerTool(operation, parseArguments(args.arguments));
 }
 
 async function callTool(name, args = {}) {
   if (TOOL_MODE === "dynamic") {
-    if (name === SEARCH_TOOL) return searchOperations(args);
-    if (name === DESCRIBE_TOOL) return describeOperation(args);
-    if (name === CALL_TOOL) {
-      return executeSwaggerTool(getTool(args.name), args.arguments || {});
-    }
+    if (name === SEARCH_TOOL) return search(args);
+    if (name === DESCRIBE_TOOL) return describe(args);
+    if (name === READ_TOOL && readCount) return run("read", args);
+    if (name === WRITE_TOOL && writeCount) return run("write", args);
+    throw new Error(`Tool not found: ${name}`);
   }
 
-  // Operation names are accepted directly in both modes
-  return executeSwaggerTool(getTool(name), args);
+  // Full mode: every operation is its own tool
+  if (typeof name !== "string" || !(name in operations)) {
+    throw new Error(`Tool not found: ${name}`);
+  }
+  return executeSwaggerTool(operations[name], args);
 }
 
 // -----------------------------------------
@@ -334,10 +247,12 @@ function getToolsListJson() {
     const list =
       TOOL_MODE === "dynamic"
         ? dynamicTools
-        : Object.values(tools).map((tool) => ({
-            name: tool.name,
-            description: tool.description,
-            inputSchema: tool.inputSchema
+        : operationList.map((operation) => ({
+            name: operation.name,
+            description: operation.description,
+            inputSchema: operation.inputSchema,
+            annotations:
+              operation.access === "read" ? READ_ANNOTATIONS : WRITE_ANNOTATIONS
           }));
 
     toolsListJson = JSON.stringify({ tools: list });
@@ -373,6 +288,10 @@ function errorText(err) {
 // -----------------------------------------
 // MCP STDIO SERVER
 // -----------------------------------------
+// Newest first. Tool annotations need 2025-03-26 or later;
+// older clients simply ignore them.
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
 function sendRaw(id, key, json) {
   process.stdout.write(
     `{"jsonrpc":"2.0","id":${JSON.stringify(id ?? null)},"${key}":${json}}\n`
@@ -410,14 +329,18 @@ rl.on("line", async (line) => {
   try {
     // MCP Initialize
     if (method === "initialize") {
+      const requested = params?.protocolVersion;
+
       sendResult(id, {
-        protocolVersion: "2024-11-05",
+        protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+          ? requested
+          : SUPPORTED_PROTOCOL_VERSIONS[0],
         capabilities: {
           tools: {}
         },
         serverInfo: {
           name: "mes-swagger-server",
-          version: "1.1.0"
+          version: "1.2.0"
         }
       });
       return;

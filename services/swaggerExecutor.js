@@ -54,8 +54,29 @@ const httpsAgent = new https.Agent({
 const http = axios.create({
   httpsAgent,
   timeout: config.timeoutMs || 30000,
-  maxBodyLength: Infinity
+  maxBodyLength: Infinity,
+  // Lists go as repeated keys (a=1&a=2), as the MES API expects, not a[]=1&a[]=2
+  paramsSerializer: { indexes: null }
 });
+
+// Swagger collectionFormat → separator for a list sent as one value
+const LIST_SEPARATORS = { csv: ",", ssv: " ", tsv: "\t", pipes: "|" };
+
+function queryValue(param, value) {
+  if (!Array.isArray(value)) return value;
+  const separator = LIST_SEPARATORS[param.collectionFormat];
+  return separator ? value.join(separator) : value;
+}
+
+// The model sometimes sends an object or a list as JSON text: send the parsed value
+function bodyValue(param, value) {
+  if (typeof value !== "string" || param.schema?.type === "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
 
 // -----------------------------------------
 // TOKEN CACHE
@@ -160,11 +181,11 @@ export async function executeSwaggerTool(tool, args = {}) {
       }
 
       if (param.in === "query") {
-        queryParams[param.name] = value;
+        queryParams[param.name] = queryValue(param, value);
       } else if (param.in === "header") {
         headers[param.name] = value;
       } else if (param.in === "body") {
-        body = value;
+        body = bodyValue(param, value);
       }
     }
 
